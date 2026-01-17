@@ -1,0 +1,515 @@
+---
+# =============================================================================
+# Playbook: NVIDIA CUDA 12.9 Drivers Installation
+# =============================================================================
+# Target OS:    Ubuntu 22.04.5 LTS (Jammy Jellyfish)
+# Purpose:      Install NVIDIA GPU drivers and CUDA toolkit for GPU computing
+# Reference:    https://docs.nvidia.com/cuda/cuda-installation-guide-linux/
+#
+# Description:
+#   This playbook automates the installation of NVIDIA proprietary drivers and
+#   the CUDA toolkit version 12.9 on Ubuntu 22.04 systems. It follows the
+#   official NVIDIA installation guide and includes:
+#   - Disabling graphical display services (Xorg) for headless/compute mode
+#   - Blacklisting the open-source nouveau driver
+#   - Installing CUDA toolkit and drivers from NVIDIA's official repository
+#   - Configuring environment variables for CUDA development
+#
+# Prerequisites:
+#   - Ubuntu 22.04.x LTS installed
+#   - NVIDIA GPU hardware present in the system
+#   - Internet connectivity to download packages
+#   - Root/sudo access on target hosts
+#
+# Usage Examples:
+#   # Basic installation on all hosts in inventory
+#   ansible-playbook -i inventory/hosts.yml playbooks/nvidia-cuda.yml
+#
+#   # Clean install (removes existing NVIDIA packages first)
+#   ansible-playbook -i inventory/hosts.yml playbooks/nvidia-cuda.yml \
+#     -e "nvidia_clean_install=true"
+#
+#   # Limit to specific host group
+#   ansible-playbook -i inventory/hosts.yml playbooks/nvidia-cuda.yml \
+#     --limit gpu-nodes
+#
+# Post-Installation:
+#   A system reboot is typically required after installation to load the
+#   NVIDIA kernel modules. After reboot, verify with: nvidia-smi
+# =============================================================================
+
+- name: Install NVIDIA CUDA 12.9 Drivers on Ubuntu 22.04
+  hosts: all
+  become: true          # Run all tasks with elevated privileges (sudo)
+  gather_facts: true    # Collect system information for conditional logic
+
+  # ===========================================================================
+  # VARIABLES SECTION
+  # ===========================================================================
+  # These variables control the CUDA installation version and repository
+  # configuration. Override these at runtime with -e flag if needed.
+  # ===========================================================================
+  vars:
+    # -------------------------------------------------------------------------
+    # cuda_version: The CUDA toolkit version to install
+    # -------------------------------------------------------------------------
+    # Format: Major-Minor (e.g., "12-9" for CUDA 12.9)
+    # This is used to construct package names like "cuda-toolkit-12-9"
+    # Available versions: Check https://developer.nvidia.com/cuda-toolkit-archive
+    cuda_version: "12-9"
+
+    # -------------------------------------------------------------------------
+    # cuda_keyring_version: Version of the NVIDIA CUDA repository keyring
+    # -------------------------------------------------------------------------
+    # The keyring package provides GPG keys for package verification
+    # Update this when NVIDIA releases a new keyring version
+    cuda_keyring_version: "1.1-1"
+
+    # -------------------------------------------------------------------------
+    # ubuntu_version: Ubuntu version code for repository URL
+    # -------------------------------------------------------------------------
+    # Format: MajorMinor without dots (e.g., "2204" for Ubuntu 22.04)
+    # Used to construct the correct repository URL for the target OS
+    ubuntu_version: "2204"
+
+    # -------------------------------------------------------------------------
+    # architecture: System CPU architecture
+    # -------------------------------------------------------------------------
+    # Common values: "x86_64" (Intel/AMD 64-bit), "aarch64" (ARM 64-bit)
+    # Must match the target system's architecture
+    architecture: "x86_64"
+
+  # ===========================================================================
+  # PRE-TASKS SECTION
+  # ===========================================================================
+  # Tasks that run before the main tasks block. Used for validation and
+  # pre-flight checks to ensure the target system meets requirements.
+  # ===========================================================================
+  pre_tasks:
+    # -------------------------------------------------------------------------
+    # Task: Verify Ubuntu 22.04 is the target OS
+    # -------------------------------------------------------------------------
+    # Purpose: Fail early if the target system is not Ubuntu 22.04
+    # Why: CUDA packages and installation steps are OS-version specific.
+    #      Running on an unsupported OS could cause system instability.
+    # -------------------------------------------------------------------------
+    - name: Verify Ubuntu 22.04 is the target OS
+      ansible.builtin.assert:
+        that:
+          - ansible_distribution == "Ubuntu"                          # Must be Ubuntu
+          - ansible_distribution_version is version('22.04', '>=')    # Version >= 22.04
+          - ansible_distribution_version is version('23.00', '<')     # Version < 23.00
+        fail_msg: "This playbook is designed for Ubuntu 22.04.x only"
+        success_msg: "Ubuntu 22.04 detected - proceeding with installation"
+
+  # ===========================================================================
+  # MAIN TASKS SECTION
+  # ===========================================================================
+  # Core installation and configuration tasks executed in order.
+  # ===========================================================================
+  tasks:
+    # -------------------------------------------------------------------------
+    # Task: Update apt cache
+    # -------------------------------------------------------------------------
+    # Purpose: Refresh the local package index from configured repositories
+    # Why: Ensures we have the latest package information before installing
+    # cache_valid_time: Skip update if cache was refreshed within 3600 seconds
+    # -------------------------------------------------------------------------
+    - name: Update apt cache
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 3600
+
+    # -------------------------------------------------------------------------
+    # Task: Install required dependencies
+    # -------------------------------------------------------------------------
+    # Purpose: Install packages required for NVIDIA driver compilation/loading
+    # Packages:
+    #   - build-essential: GCC compiler and development tools for DKMS
+    #   - dkms: Dynamic Kernel Module Support for driver rebuilds on kernel updates
+    #   - linux-headers-*: Kernel headers matching running kernel for module compilation
+    #   - wget: Download utility for fetching packages
+    #   - gnupg: GPG for repository key verification
+    #   - software-properties-common: Tools for managing apt repositories
+    # -------------------------------------------------------------------------
+    - name: Install required dependencies
+      ansible.builtin.apt:
+        name:
+          - build-essential
+          - dkms
+          - linux-headers-{{ ansible_kernel }}
+          - wget
+          - gnupg
+          - software-properties-common
+        state: present
+
+    # -------------------------------------------------------------------------
+    # Task: Remove any existing NVIDIA installations (optional cleanup)
+    # -------------------------------------------------------------------------
+    # Purpose: Clean slate installation by removing previous NVIDIA packages
+    # When: Only runs if nvidia_clean_install variable is set to true
+    # Why: Prevents conflicts between different driver versions
+    # Warning: This will remove ALL NVIDIA packages - use with caution
+    # -------------------------------------------------------------------------
+    - name: Remove any existing NVIDIA installations (optional cleanup)
+      ansible.builtin.apt:
+        name:
+          - nvidia-*
+          - libnvidia-*
+        state: absent
+        purge: true           # Also remove configuration files
+      when: nvidia_clean_install | default(false) | bool
+      ignore_errors: true     # Continue even if packages don't exist
+
+    # =========================================================================
+    # XORG/DISPLAY MANAGER DISABLE SECTION
+    # =========================================================================
+    # The following tasks disable graphical display services. This is required
+    # for headless GPU compute servers and prevents conflicts between display
+    # and compute workloads. The NVIDIA driver cannot be installed while Xorg
+    # is using the GPU.
+    # =========================================================================
+
+    # -------------------------------------------------------------------------
+    # Task: Stop display manager service (gdm3/lightdm/sddm)
+    # -------------------------------------------------------------------------
+    # Purpose: Stop any running graphical login managers
+    # Services:
+    #   - gdm3: GNOME Display Manager (default on Ubuntu Desktop with GNOME)
+    #   - lightdm: Light Display Manager (common on Xubuntu, Lubuntu)
+    #   - sddm: Simple Desktop Display Manager (KDE Plasma default)
+    # Why: Display managers hold locks on the GPU, preventing driver installation
+    # -------------------------------------------------------------------------
+    - name: Stop display manager service (gdm3/lightdm/sddm)
+      ansible.builtin.service:
+        name: "{{ item }}"
+        state: stopped
+      loop:
+        - gdm3
+        - lightdm
+        - sddm
+      failed_when: false      # Don't fail if service doesn't exist
+      ignore_errors: true     # Continue with other services
+
+    # -------------------------------------------------------------------------
+    # Task: Disable display manager services
+    # -------------------------------------------------------------------------
+    # Purpose: Prevent display managers from starting on boot
+    # Actions:
+    #   - enabled: false - Remove from systemd startup
+    #   - masked: true - Prevent manual or dependency-based starting
+    # Why: Ensures system boots into text mode for compute workloads
+    # -------------------------------------------------------------------------
+    - name: Disable display manager services
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+        enabled: false
+        masked: true          # Strongest form of disable - prevents any start
+      loop:
+        - gdm3
+        - lightdm
+        - sddm
+      failed_when: false
+      ignore_errors: true
+
+    # -------------------------------------------------------------------------
+    # Task: Set default target to multi-user (non-graphical)
+    # -------------------------------------------------------------------------
+    # Purpose: Configure system to boot into text/console mode by default
+    # Targets:
+    #   - multi-user.target: Text mode with networking (runlevel 3 equivalent)
+    #   - graphical.target: GUI mode (runlevel 5 equivalent) - NOT used here
+    # Why: Prevents automatic GUI startup, dedicating GPU to compute tasks
+    # -------------------------------------------------------------------------
+    - name: Set default target to multi-user (non-graphical)
+      ansible.builtin.command: systemctl set-default multi-user.target
+      changed_when: true
+
+    # -------------------------------------------------------------------------
+    # Task: Stop Xorg processes if running
+    # -------------------------------------------------------------------------
+    # Purpose: Forcefully terminate any running X server processes
+    # Processes:
+    #   - Xorg: The X.Org display server
+    #   - X: Symlink/alias for Xorg
+    # Why: Releases GPU resources held by the display server
+    # Note: Uses SIGKILL (-9) for immediate termination
+    # -------------------------------------------------------------------------
+    - name: Stop Xorg processes if running
+      ansible.builtin.shell: |
+        pkill -9 Xorg || true
+        pkill -9 X || true
+      changed_when: false
+      failed_when: false
+
+    # -------------------------------------------------------------------------
+    # Task: Disable Xorg from starting automatically
+    # -------------------------------------------------------------------------
+    # Purpose: Clear the default display manager configuration file
+    # File: /etc/X11/default-display-manager
+    # Why: Empty file prevents X from knowing which display manager to start
+    # -------------------------------------------------------------------------
+    - name: Disable Xorg from starting automatically
+      ansible.builtin.copy:
+        dest: /etc/X11/default-display-manager
+        content: ""
+        owner: root
+        group: root
+        mode: '0644'
+      failed_when: false
+
+    # =========================================================================
+    # NOUVEAU DRIVER BLACKLIST SECTION
+    # =========================================================================
+    # The nouveau driver is the open-source NVIDIA driver included in Linux.
+    # It must be disabled before installing proprietary NVIDIA drivers to
+    # prevent conflicts and ensure the proprietary driver loads correctly.
+    # =========================================================================
+
+    # -------------------------------------------------------------------------
+    # Task: Check if nouveau driver is loaded
+    # -------------------------------------------------------------------------
+    # Purpose: Detect if the nouveau kernel module is currently loaded
+    # Command: lsmod lists loaded kernel modules, grep filters for nouveau
+    # Register: Stores result for conditional blacklisting
+    # -------------------------------------------------------------------------
+    - name: Check if nouveau driver is loaded
+      ansible.builtin.shell: lsmod | grep -i nouveau || true
+      register: nouveau_check
+      changed_when: false
+
+    # -------------------------------------------------------------------------
+    # Task: Blacklist nouveau driver
+    # -------------------------------------------------------------------------
+    # Purpose: Prevent the nouveau driver from loading at boot
+    # File: /etc/modprobe.d/blacklist-nouveau.conf
+    # Options:
+    #   - blacklist nouveau: Prevents automatic loading
+    #   - options nouveau modeset=0: Disables kernel mode setting
+    # When: Only if nouveau is currently loaded
+    # Handler: Triggers initramfs update to apply blacklist
+    # -------------------------------------------------------------------------
+    - name: Blacklist nouveau driver
+      ansible.builtin.copy:
+        dest: /etc/modprobe.d/blacklist-nouveau.conf
+        content: |
+          blacklist nouveau
+          options nouveau modeset=0
+        owner: root
+        group: root
+        mode: '0644'
+      when: nouveau_check.stdout | length > 0
+      notify: Update initramfs
+
+    # =========================================================================
+    # NVIDIA CUDA REPOSITORY SETUP SECTION
+    # =========================================================================
+    # Configure the official NVIDIA CUDA repository for package installation.
+    # Using the official repository ensures we get properly signed packages
+    # and automatic updates.
+    # =========================================================================
+
+    # -------------------------------------------------------------------------
+    # Task: Download NVIDIA CUDA keyring package
+    # -------------------------------------------------------------------------
+    # Purpose: Download the GPG keyring for NVIDIA repository verification
+    # URL: Constructed from ubuntu_version, architecture, and keyring_version
+    # Why: Required for apt to verify package signatures from NVIDIA repo
+    # -------------------------------------------------------------------------
+    - name: Download NVIDIA CUDA keyring package
+      ansible.builtin.get_url:
+        url: "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu{{ ubuntu_version }}/{{ architecture }}/cuda-keyring_{{ cuda_keyring_version }}_all.deb"
+        dest: "/tmp/cuda-keyring_{{ cuda_keyring_version }}_all.deb"
+        mode: '0644'
+
+    # -------------------------------------------------------------------------
+    # Task: Install NVIDIA CUDA keyring
+    # -------------------------------------------------------------------------
+    # Purpose: Install the keyring package which adds the NVIDIA repository
+    # Result: Adds /etc/apt/sources.list.d/cuda-*.list repository files
+    # -------------------------------------------------------------------------
+    - name: Install NVIDIA CUDA keyring
+      ansible.builtin.apt:
+        deb: "/tmp/cuda-keyring_{{ cuda_keyring_version }}_all.deb"
+        state: present
+
+    # -------------------------------------------------------------------------
+    # Task: Update apt cache after adding CUDA repository
+    # -------------------------------------------------------------------------
+    # Purpose: Refresh package index to include NVIDIA CUDA packages
+    # Why: Required before we can install packages from the new repository
+    # -------------------------------------------------------------------------
+    - name: Update apt cache after adding CUDA repository
+      ansible.builtin.apt:
+        update_cache: true
+
+    # =========================================================================
+    # CUDA INSTALLATION SECTION
+    # =========================================================================
+    # Install the CUDA toolkit and drivers from the NVIDIA repository.
+    # =========================================================================
+
+    # -------------------------------------------------------------------------
+    # Task: Install CUDA toolkit and drivers
+    # -------------------------------------------------------------------------
+    # Purpose: Install the main CUDA packages
+    # Packages:
+    #   - cuda-toolkit-12-9: CUDA compiler (nvcc), libraries, headers, samples
+    #   - cuda-drivers: NVIDIA GPU drivers matching the CUDA version
+    # Register: Stores result to check if installation changed (for reboot)
+    # -------------------------------------------------------------------------
+    - name: Install CUDA toolkit and drivers
+      ansible.builtin.apt:
+        name:
+          - "cuda-toolkit-{{ cuda_version }}"
+          - "cuda-drivers"
+        state: present
+      register: cuda_install
+
+    # =========================================================================
+    # ENVIRONMENT CONFIGURATION SECTION
+    # =========================================================================
+    # Configure system-wide environment variables and library paths for CUDA.
+    # =========================================================================
+
+    # -------------------------------------------------------------------------
+    # Task: Configure CUDA environment variables
+    # -------------------------------------------------------------------------
+    # Purpose: Set PATH and LD_LIBRARY_PATH for all users
+    # File: /etc/profile.d/cuda.sh - Sourced on login for all users
+    # Variables:
+    #   - PATH: Adds CUDA binaries (nvcc, nvidia-smi, etc.)
+    #   - LD_LIBRARY_PATH: Adds CUDA shared libraries for runtime linking
+    # -------------------------------------------------------------------------
+    - name: Configure CUDA environment variables
+      ansible.builtin.copy:
+        dest: /etc/profile.d/cuda.sh
+        content: |
+          # CUDA 12.9 Environment Configuration
+          # This file is sourced by /etc/profile for login shells
+          export PATH=/usr/local/cuda-12.9/bin${PATH:+:${PATH}}
+          export LD_LIBRARY_PATH=/usr/local/cuda-12.9/lib64${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}
+        owner: root
+        group: root
+        mode: '0644'
+
+    # -------------------------------------------------------------------------
+    # Task: Add CUDA library path to ldconfig
+    # -------------------------------------------------------------------------
+    # Purpose: Register CUDA libraries with the dynamic linker
+    # File: /etc/ld.so.conf.d/cuda-12-9.conf
+    # Why: Allows system to find CUDA libraries without LD_LIBRARY_PATH
+    # Handler: Triggers ldconfig to rebuild library cache
+    # -------------------------------------------------------------------------
+    - name: Add CUDA library path to ldconfig
+      ansible.builtin.copy:
+        dest: /etc/ld.so.conf.d/cuda-12-9.conf
+        content: |
+          /usr/local/cuda-12.9/lib64
+        owner: root
+        group: root
+        mode: '0644'
+      notify: Update ldconfig
+
+    # =========================================================================
+    # CLEANUP SECTION
+    # =========================================================================
+
+    # -------------------------------------------------------------------------
+    # Task: Clean up downloaded keyring package
+    # -------------------------------------------------------------------------
+    # Purpose: Remove temporary download file to save disk space
+    # -------------------------------------------------------------------------
+    - name: Clean up downloaded keyring package
+      ansible.builtin.file:
+        path: "/tmp/cuda-keyring_{{ cuda_keyring_version }}_all.deb"
+        state: absent
+
+    # =========================================================================
+    # REBOOT CHECK SECTION
+    # =========================================================================
+
+    # -------------------------------------------------------------------------
+    # Task: Check if reboot is required
+    # -------------------------------------------------------------------------
+    # Purpose: Detect if Ubuntu has flagged a reboot requirement
+    # File: /var/run/reboot-required - Created by packages needing reboot
+    # -------------------------------------------------------------------------
+    - name: Check if reboot is required
+      ansible.builtin.stat:
+        path: /var/run/reboot-required
+      register: reboot_required
+
+    # -------------------------------------------------------------------------
+    # Task: Display reboot notification
+    # -------------------------------------------------------------------------
+    # Purpose: Inform the operator that a reboot is needed
+    # When: Reboot file exists OR CUDA packages were just installed
+    # -------------------------------------------------------------------------
+    - name: Display reboot notification
+      ansible.builtin.debug:
+        msg: "A system reboot is required to complete NVIDIA driver installation"
+      when: reboot_required.stat.exists or cuda_install.changed
+
+  # ===========================================================================
+  # HANDLERS SECTION
+  # ===========================================================================
+  # Handlers are tasks that only run when notified by other tasks.
+  # They run once at the end of the play, even if notified multiple times.
+  # ===========================================================================
+  handlers:
+    # -------------------------------------------------------------------------
+    # Handler: Update initramfs
+    # -------------------------------------------------------------------------
+    # Purpose: Rebuild the initial RAM filesystem image
+    # Why: Required after blacklisting nouveau to ensure it's not loaded at boot
+    # Command: update-initramfs -u updates the current kernel's initramfs
+    # -------------------------------------------------------------------------
+    - name: Update initramfs
+      ansible.builtin.command: update-initramfs -u
+      changed_when: true
+
+    # -------------------------------------------------------------------------
+    # Handler: Update ldconfig
+    # -------------------------------------------------------------------------
+    # Purpose: Rebuild the dynamic linker cache
+    # Why: Required after adding new library paths to /etc/ld.so.conf.d/
+    # Command: ldconfig scans library directories and updates /etc/ld.so.cache
+    # -------------------------------------------------------------------------
+    - name: Update ldconfig
+      ansible.builtin.command: ldconfig
+      changed_when: true
+
+  # ===========================================================================
+  # POST-TASKS SECTION
+  # ===========================================================================
+  # Tasks that run after the main tasks block. Used for verification and
+  # status reporting.
+  # ===========================================================================
+  post_tasks:
+    # -------------------------------------------------------------------------
+    # Task: Verify NVIDIA driver installation (if not requiring reboot)
+    # -------------------------------------------------------------------------
+    # Purpose: Run nvidia-smi to verify driver is working
+    # Command: nvidia-smi displays GPU status and driver version
+    # When: Only if no reboot is pending (driver won't work until reboot)
+    # -------------------------------------------------------------------------
+    - name: Verify NVIDIA driver installation (if not requiring reboot)
+      ansible.builtin.command: nvidia-smi
+      register: nvidia_smi_output
+      changed_when: false
+      failed_when: false
+      when: not (reboot_required.stat.exists or cuda_install.changed)
+
+    # -------------------------------------------------------------------------
+    # Task: Display NVIDIA driver status
+    # -------------------------------------------------------------------------
+    # Purpose: Show nvidia-smi output to operator for verification
+    # Output: GPU name, driver version, CUDA version, memory usage, etc.
+    # -------------------------------------------------------------------------
+    - name: Display NVIDIA driver status
+      ansible.builtin.debug:
+        var: nvidia_smi_output.stdout_lines
+      when:
+        - nvidia_smi_output is defined
+        - nvidia_smi_output.rc == 0

@@ -1,0 +1,7 @@
+---
+all:
+  children:
+    ai-ref:
+      hosts:
+        ai-ref-1:
+        ai-ref-2:
