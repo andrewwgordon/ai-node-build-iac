@@ -11,6 +11,16 @@
 #   systems following Docker's official installation guide. It includes:
 #   - Removal of conflicting legacy Docker packages
 #   - Installation from Docker's official apt repository
+#
+# Description:
+#   This playbook automates the installation of Docker CE on Ubuntu 22.04
+#   systems following Docker's official installation guide. It includes:
+#   - Removal of conflicting legacy Docker packages
+#   - Installation from Docker's official apt repository
+- name: Docker CE (Community Edition) Installation
+  hosts: all
+  become: true
+
   vars:
     docker_users: []
     docker_compose_install: true
@@ -20,13 +30,12 @@
         max-size: "10m"
         max-file: "3"
       storage-driver: "overlay2"
-
   pre_tasks:
     - name: Verify Ubuntu 22.04 is the target OS
       ansible.builtin.assert:
         that:
           - ansible_distribution == "Ubuntu"
-          - ansible_distribution_version is version('22.04', '>=')
+          - ansible_distribution_version is version('22.04', '>=' )
           - ansible_distribution_version is version('23.00', '<')
         fail_msg: "This playbook is designed for Ubuntu 22.04.x only"
         success_msg: "Ubuntu 22.04 detected - proceeding with installation"
